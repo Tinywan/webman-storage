@@ -52,13 +52,13 @@ class OssAdapter extends AdapterAbstract
             foreach ($this->files as $key => $file) {
                 $uniqueId = hash_file($this->algo, $file->getPathname());
                 $saveName = $uniqueId . '.' . $file->getUploadExtension();
-                $object = $this->config['dirname'] . $this->dirSeparator . $saveName;
+                $object = $this->buildObjectKey($saveName);
                 $temp = [
                     'key' => $key,
                     'origin_name' => $file->getUploadName(),
                     'save_name' => $saveName,
                     'save_path' => $object,
-                    'url' => $this->config['domain'] . $this->dirSeparator . $object,
+                    'url' => $this->buildObjectUrl($object),
                     'unique_id' => $uniqueId,
                     'size' => $file->getSize(),
                     'mime_type' => $file->getUploadMimeType(),
@@ -70,8 +70,8 @@ class OssAdapter extends AdapterAbstract
                     $file->getPathname(),
                     $options,
                 );
-                if (!isset($upload['info']) && 200 !== $upload['info']['http_code']) {
-                    throw new StorageException((string) $upload);
+                if (200 !== ($upload['info']['http_code'] ?? null)) {
+                    throw new StorageException($this->stringifyResult($upload));
                 }
                 array_push($result, $temp);
             }
@@ -91,26 +91,28 @@ class OssAdapter extends AdapterAbstract
      */
     public function uploadBase64(string $base64, string $extension = 'png')
     {
-        $base64 = explode(',', $base64);
+        $parts = explode(',', $base64, 2);
+        $binary = base64_decode($parts[1] ?? $parts[0], true);
+        if (false === $binary || '' === $binary) {
+            return $this->setError(false, '无效的 Base64 数据');
+        }
         $uniqueId = date('YmdHis') . uniqid();
-        $object = $this->config['dirname'] . $this->dirSeparator . $uniqueId . '.' . $extension;
+        $object = $this->buildObjectKey($uniqueId . '.' . $extension);
 
         try {
-            $result = $this->getInstance()->putObject($this->config['bucket'], $object, base64_decode($base64[1]));
-            if (!isset($result['info']) && 200 !== $result['info']['http_code']) {
-                return $this->setError(false, (string) $result);
+            $result = $this->getInstance()->putObject($this->config['bucket'], $object, $binary);
+            if (200 !== ($result['info']['http_code'] ?? null)) {
+                return $this->setError(false, $this->stringifyResult($result));
             }
         } catch (OssException $e) {
             return $this->setError(false, $e->getMessage());
         }
-        $imgLen = strlen($base64[1]);
-        $fileSize = $imgLen - (($imgLen / 8) * 2);
 
         return [
             'save_path' => $object,
-            'url' => $this->config['domain'] . $this->dirSeparator . $object,
+            'url' => $this->buildObjectUrl($object),
             'unique_id' => $uniqueId,
-            'size' => $fileSize,
+            'size' => strlen($binary),
             'extension' => $extension,
         ];
     }
@@ -130,22 +132,86 @@ class OssAdapter extends AdapterAbstract
         }
 
         $uniqueId = hash_file($this->algo, $file->getPathname());
-        $object = $this->config['dirname'] . $this->dirSeparator . $uniqueId . '.' . $file->getExtension();
+        $object = $this->buildObjectKey($uniqueId . '.' . $file->getExtension());
 
         $result = [
             'origin_name' => $file->getRealPath(),
             'save_path' => $object,
-            'url' => $this->config['domain'] . $this->dirSeparator . $object,
+            'url' => $this->buildObjectUrl($object),
             'unique_id' => $uniqueId,
             'size' => $file->getSize(),
             'extension' => $file->getExtension(),
         ];
         $upload = $this->getInstance()->uploadFile($this->config['bucket'], $object, $file->getRealPath());
-        if (!isset($upload['info']) && 200 !== $upload['info']['http_code']) {
-            throw new StorageException((string) $upload);
+        if (200 !== ($upload['info']['http_code'] ?? null)) {
+            throw new StorageException($this->stringifyResult($upload));
         }
 
         return $result;
+    }
+
+    /**
+     * @desc: 读取私有对象内容
+     *
+     * @throws StorageException
+     */
+    public function getObject(string $object, array $options = []): string
+    {
+        try {
+            return (string) $this->getInstance()->getObject($this->config['bucket'], $object, $options);
+        } catch (Throwable|OssException $exception) {
+            throw new StorageException($exception->getMessage());
+        }
+    }
+
+    /**
+     * @desc: 生成私有对象临时签名地址
+     *
+     * @throws StorageException
+     */
+    public function signUrl(
+        string $object,
+        int $timeout = 60,
+        string $method = OssClient::OSS_HTTP_GET,
+        array $options = [],
+    ): string {
+        try {
+            return (string) $this->getInstance()->signUrl(
+                $this->config['bucket'],
+                $object,
+                $timeout,
+                $method,
+                $options,
+            );
+        } catch (Throwable|OssException $exception) {
+            throw new StorageException($exception->getMessage());
+        }
+    }
+
+    /**
+     * @desc: 删除对象
+     *
+     * @throws StorageException
+     */
+    public function deleteObject(string $object, array $options = []): bool
+    {
+        try {
+            $this->getInstance()->deleteObject($this->config['bucket'], $object, $options);
+        } catch (Throwable|OssException $exception) {
+            throw new StorageException($exception->getMessage());
+        }
+
+        return true;
+    }
+
+    /**
+     * @desc: 将上游返回结果安全序列化为错误消息字符串
+     *
+     * @param mixed $result
+     */
+    protected function stringifyResult($result): string
+    {
+        return is_array($result) ? (string) json_encode($result, JSON_UNESCAPED_UNICODE) : (string) $result;
     }
 
     /**
@@ -163,7 +229,7 @@ class OssAdapter extends AdapterAbstract
         try {
             $session = $this->loadSession($file_id);
             if (empty($session['upload_id'])) {
-                $object = $this->config['dirname'] . $this->dirSeparator . $file_id;
+                $object = $this->buildObjectKey($file_id);
                 $session = [
                     'upload_id' => (string) $this->getInstance()->initiateMultipartUpload(
                         $this->config['bucket'],
@@ -249,7 +315,7 @@ class OssAdapter extends AdapterAbstract
                     $listParts,
                 );
                 [$saveName, $extension, $uniqueId] = $this->chunkFinalName($file_id, $file_name, $options);
-                $finalObject = $this->config['dirname'] . $this->dirSeparator . $saveName;
+                $finalObject = $this->buildObjectKey($saveName);
                 $this->getInstance()->copyObject(
                     $this->config['bucket'],
                     $session['object'],
@@ -266,7 +332,7 @@ class OssAdapter extends AdapterAbstract
                 'origin_name' => $file_name,
                 'save_name' => $saveName,
                 'save_path' => $finalObject,
-                'url' => $this->config['domain'] . $this->dirSeparator . $finalObject,
+                'url' => $this->buildObjectUrl($finalObject),
                 'unique_id' => $uniqueId,
                 'size' => $size,
                 'mime_type' => (string) ($options['mime_type'] ?? 'application/octet-stream'),
@@ -275,5 +341,25 @@ class OssAdapter extends AdapterAbstract
         } finally {
             $this->releaseMergeLock($lock);
         }
+    }
+
+    /**
+     * @desc: 拼接规范化的 OSS 对象键（固定使用正斜杠，去除首尾多余分隔符）
+     */
+    protected function buildObjectKey(string $name): string
+    {
+        $dirname = str_replace('\\', '/', (string) ($this->config['dirname'] ?? ''));
+        $dirname = trim((string) preg_replace('#/+#', '/', $dirname), '/');
+        $name = ltrim(str_replace('\\', '/', $name), '/');
+
+        return '' === $dirname ? $name : $dirname . '/' . $name;
+    }
+
+    /**
+     * @desc: 拼接规范化的 OSS 访问地址
+     */
+    protected function buildObjectUrl(string $object): string
+    {
+        return rtrim((string) ($this->config['domain'] ?? ''), '/') . '/' . ltrim($object, '/');
     }
 }
